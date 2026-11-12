@@ -954,7 +954,9 @@ class MqttTlsProxy:
             for endpoint in (src, dst):
                 _shutdown_endpoint(endpoint)
 
-    def _handle_client(self, tls_conn: socket.socket | ssl.SSLSocket, addr: tuple[str, int]) -> None:
+    def _handle_client(
+        self, tls_conn: socket.socket | ssl.SSLSocket, addr: tuple[str, int] | tuple[str, int, int, int]
+    ) -> None:
         conn_id = self._next_conn()
         backend: socket.socket | None = None
         relay_threads: list[threading.Thread] = []
@@ -1004,8 +1006,7 @@ class MqttTlsProxy:
                 return
 
             self._bind_authenticated_device_topic(conn_id, auth_reason, str((connect_info or {}).get("username") or ""))
-            backend = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            backend.connect((self.backend_host, self.backend_port))
+            backend = socket.create_connection((self.backend_host, self.backend_port))
             self._register_conn_endpoints(conn_id, tls_conn, backend)
             if onboarding_candidate is not None:
                 self._set_pending_onboarding_auth(conn_id, onboarding_candidate)
@@ -1050,15 +1051,13 @@ class MqttTlsProxy:
         lost inside the accept thread.
         """
         self._tls_ctx = self._build_tls_context() if self.tls_enabled else None
-        server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            server_socket.bind((self.listen_host, self.listen_port))
-            server_socket.listen(10)
-        except OSError:
-            server_socket.close()
-            raise
-        self._server_socket = server_socket
+        # Match the configured address family, just like the HTTP listener.
+        # create_server keeps IPv6 listeners IPv6-only, avoiding mapped IPv4
+        # peer addresses in the HTTP/MQTT onboarding identity checks.
+        family, _, _, _, address = socket.getaddrinfo(
+            self.listen_host, self.listen_port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
+        )[0]
+        self._server_socket = socket.create_server(address, family=family, backlog=10)
         self._running = True
         self._ensure_trace_worker()
         thread = threading.Thread(target=self._run, daemon=True, name="mqtt-tls-proxy")
@@ -1102,7 +1101,7 @@ class MqttTlsProxy:
         self,
         *,
         raw_conn: socket.socket,
-        addr: tuple[str, int],
+        addr: tuple[str, int] | tuple[str, int, int, int],
         tls_ctx: ssl.SSLContext | None,
     ) -> socket.socket | ssl.SSLSocket | None:
         if not self.tls_enabled:
@@ -1122,7 +1121,7 @@ class MqttTlsProxy:
     def _accept_and_handle_client(
         self,
         raw_conn: socket.socket,
-        addr: tuple[str, int],
+        addr: tuple[str, int] | tuple[str, int, int, int],
         tls_ctx: ssl.SSLContext | None,
     ) -> None:
         # Runs on its own thread with a bounded handshake,
